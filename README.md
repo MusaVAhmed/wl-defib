@@ -1,3 +1,5 @@
+![wl-defib](assets/wl-defib-logo.png)
+
 # broadcom-sta stall recovery ("Road C")
 
 Self-healing for the abandoned proprietary `wl` driver (broadcom-sta
