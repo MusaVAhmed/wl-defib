@@ -1,0 +1,177 @@
+Only in b/src/shared: linux_osl.o
+Only in b/src/shared: .linux_osl.o.cmd
+diff --color -ru a/src/wl/sys/wl_cfg80211_hybrid.c b/src/wl/sys/wl_cfg80211_hybrid.c
+--- a/src/wl/sys/wl_cfg80211_hybrid.c	2025-05-15 13:46:38.000000000 -0500
++++ b/src/wl/sys/wl_cfg80211_hybrid.c	2026-08-18 13:09:25.829382863 -0500
+@@ -1171,6 +1171,7 @@
+ 	s32 err = 0;
+ 
+ 	err = wl_dev_intvar_get(ndev, "qtxpower", &txpwrdbm);
++	wl_recovery_note_ioctl(ndev, err);	/* NM's poll doubles as health probe */
+ 	if (err) {
+ 		WL_ERR(("error (%d)\n", err));
+ 		return err;
+Only in b/src/wl/sys: wl_cfg80211_hybrid.o
+Only in b/src/wl/sys: .wl_cfg80211_hybrid.o.cmd
+Only in b/src/wl/sys: wl_iw.o
+Only in b/src/wl/sys: .wl_iw.o.cmd
+diff --color -ru a/src/wl/sys/wl_linux.c b/src/wl/sys/wl_linux.c
+--- a/src/wl/sys/wl_linux.c	2025-05-15 13:46:38.000000000 -0500
++++ b/src/wl/sys/wl_linux.c	2026-08-18 13:17:06.918743315 -0500
+@@ -1213,6 +1213,94 @@
+ 		netif_wake_queue(dev);
+ }
+ 
++/* --- stall recovery ("Road C") -------------------------------------------
++ * Strategy: never touch the closed core's internals. Detect a wedge from the
++ * outside (counters frozen + queue stopped, or sustained ioctl failures) and
++ * drive the core through its own public down/up cycle, exactly as if the
++ * admin had bounced the interface. Costs one re-association (~5-10s) instead
++ * of an indefinite silent outage.
++ */
++#define WL_RC_STALL_TICKS	30	/* watchdog ticks (~1s each) of frozen TX */
++#define WL_RC_IOCTL_ERRS	12	/* consecutive ioctl failures (NM polls ~5s) */
++#define WL_RC_MIN_INTERVAL	(60 * HZ)	/* at most one recovery per minute */
++#define WL_RC_ESCALATE		3	/* consec ineffective recoveries -> tell userspace */
++
++/* test/ops knob: writing 1 fires a recovery on the next watchdog tick (then
++ * self-clears). Proves the recovery path on demand instead of waiting weeks
++ * for a natural wedge. */
++static int rc_force = 0;
++module_param(rc_force, int, 0644);
++MODULE_PARM_DESC(rc_force, "set to 1 to force a wl stall-recovery cycle (self-clears)");
++
++static int wl_schedule_task(wl_info_t *wl, void (*fn)(struct wl_task *task), void *context);
++
++static void
++wl_recover_task(wl_task_t *task)
++{
++	wl_info_t *wl = (wl_info_t *)task->context;
++
++	WL_LOCK(wl);
++	if (wl->pub->up) {
++		WL_ERROR(("wl%d: RECOVERY: core wedged, cycling wl_down/wl_up "
++			"(recovery #%u since load)\n", wl->pub->unit, wl->rc_recoveries));
++		wl_down(wl);
++		wl_up(wl);
++	}
++	wl->rc_in_progress = FALSE;
++	wl->rc_stall_ticks = 0;
++	wl->rc_ioctl_errs = 0;
++	WL_UNLOCK(wl);
++
++	MFREE(wl->osh, task, sizeof(wl_task_t));
++	atomic_dec(&wl->callbacks);
++}
++
++static void
++wl_request_recovery(wl_info_t *wl, const char *why)
++{
++	if (wl->rc_in_progress)
++		return;
++	if (wl->rc_next_allowed && time_before(jiffies, wl->rc_next_allowed))
++		return;
++	wl->rc_next_allowed = jiffies + WL_RC_MIN_INTERVAL;
++	wl->rc_recoveries++;
++	wl->rc_consec++;
++	wl->rc_in_progress = TRUE;
++	WL_ERROR(("wl%d: RECOVERY requested: %s\n", wl->pub->unit, why));
++	if (wl->rc_consec >= WL_RC_ESCALATE)
++		/* stable string: userspace watchdogs key on this to escalate to
++		 * module reload / PCIe rescan — recovery alone isn't clearing it */
++		WL_ERROR(("wl%d: RECOVERY ESCALATE: %u consecutive recoveries "
++			"without recovering health\n", wl->pub->unit, wl->rc_consec));
++	if (wl_schedule_task(wl, wl_recover_task, wl))
++		wl->rc_in_progress = FALSE;	/* alloc failed; try next trigger */
++}
++
++/* Called from the cfg80211 glue on every qtxpower poll (NetworkManager polls
++ * every few seconds, making userspace our free health prober). err==0 resets
++ * the streak. Unlocked counter updates are deliberate: races only smear the
++ * streak length by one, and the recovery path itself is properly locked. */
++void
++wl_recovery_note_ioctl(struct net_device *dev, int err)
++{
++	wl_info_t *wl;
++
++	if (!dev)
++		return;
++	wl = WL_INFO(dev);
++	if (!wl || !wl->pub)
++		return;
++	if (err == 0) {
++		wl->rc_ioctl_errs = 0;
++		wl->rc_consec = 0;	/* health restored: recovery was effective */
++		return;
++	}
++	if (!wl->pub->up)
++		return;	/* interface down on purpose is not a stall */
++	if (++wl->rc_ioctl_errs >= WL_RC_IOCTL_ERRS)
++		wl_request_recovery(wl, "sustained ioctl failures from closed core");
++}
++
+ static int
+ wl_schedule_task(wl_info_t *wl, void (*fn)(struct wl_task *task), void *context)
+ {
+@@ -3267,6 +3355,28 @@
+ 			memset(&wlcif_stats, 0, sizeof(wlc_if_stats_t));
+ 			wlc_wlcif_stats_get(wl->wlc, wlif->wlcif, &wlcif_stats);
+ 
++			/* stall sensor: TX queue stopped by flow control while
++			 * frame counters are frozen means the closed core has
++			 * stopped consuming work. Deltas, not absolutes, so
++			 * u32 wrap is harmless. Primary interface only. */
++			if (wl->pub->up && wlif->dev && wlif->dev == wl->dev) {
++				uint32 tx = WLCNTVAL(wlcif_stats.txframe);
++				uint32 rx = WLCNTVAL(wlcif_stats.rxframe);
++				bool moved = (tx != wl->rc_last_tx) ||
++				             (rx != wl->rc_last_rx);
++				wl->rc_last_tx = tx;
++				wl->rc_last_rx = rx;
++				if (rc_force) {
++					rc_force = 0;
++					wl_request_recovery(wl, "manual trigger (rc_force)");
++				}
++				if (moved || !netif_queue_stopped(wlif->dev))
++					wl->rc_stall_ticks = 0;
++				else if (++wl->rc_stall_ticks >= WL_RC_STALL_TICKS)
++					wl_request_recovery(wl,
++						"tx queue stopped, counters frozen");
++			}
++
+ 			if (wl->pub->up) {
+ 				ASSERT(wlif->stats_id < 2);
+ 
+diff --color -ru a/src/wl/sys/wl_linux.h b/src/wl/sys/wl_linux.h
+--- a/src/wl/sys/wl_linux.h	2025-05-15 13:46:38.000000000 -0500
++++ b/src/wl/sys/wl_linux.h	2026-08-18 13:17:06.915743422 -0500
+@@ -137,6 +137,20 @@
+ 	struct proc_dir_entry *proc_entry;	
+ 	uchar* bar1_addr;
+ 	uint32 bar1_size;
++
++	/* --- stall recovery ("Road C") ------------------------------------
++	 * The closed core (wlc_hybrid.o) can wedge: ioctls return errors and
++	 * TX freezes while the link stays nominally up (observed 2026-08-16:
++	 * 11h of TLS timeouts + get_tx_power error spam, link "up" whole time).
++	 * These fields feed two detectors that live entirely in open code. */
++	uint32	rc_last_tx;	/* txframe at last watchdog tick */
++	uint32	rc_last_rx;	/* rxframe at last watchdog tick */
++	uint	rc_stall_ticks;	/* consecutive ticks: queue stopped, no progress */
++	uint	rc_ioctl_errs;	/* consecutive cfg80211-visible ioctl failures */
++	unsigned long rc_next_allowed;	/* jiffies; rate-limits recovery */
++	uint	rc_recoveries;	/* total this module load, for the logs */
++	bool	rc_in_progress;	/* a recovery task is queued/running */
++	uint	rc_consec;	/* recoveries with no healthy ioctl between: escalation signal */
+ };
+ 
+ #define HYBRID_PROC   "brcm_monitor"
+@@ -190,5 +204,6 @@
+ extern int  wl_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd);
+ extern int wlc_ioctl_internal(struct net_device *dev, int cmd, void *buf, int len);
+ extern struct net_device * wl_netdev_get(wl_info_t *wl);
++extern void wl_recovery_note_ioctl(struct net_device *dev, int err);
+ 
+ #endif 
+Only in b/src/wl/sys: wl_linux.o
+Only in b/src/wl/sys: .wl_linux.o.cmd

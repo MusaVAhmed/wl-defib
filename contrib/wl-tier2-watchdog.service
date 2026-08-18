@@ -1,0 +1,12 @@
+# Tier-2 escalation: the in-driver recovery (tier 1) logs "RECOVERY ESCALATE"
+# when 3 consecutive down/up cycles fail to restore health. This unit watches
+# for that stable string and escalates to a full module reload — the one thing
+# the driver cannot do to itself.
+# NOT INSTALLED BY DEFAULT. Enable only on a host where tier 1 is deployed.
+[Unit]
+Description=wl tier-2 recovery: module reload when in-driver recovery is ineffective
+[Service]
+ExecStart=/bin/sh -c 'journalctl -kf | grep --line-buffered "RECOVERY ESCALATE" | while read -r _; do logger -t wl-tier2 "escalating: reloading wl"; modprobe -r wl && modprobe wl; done'
+Restart=always
+[Install]
+WantedBy=multi-user.target
